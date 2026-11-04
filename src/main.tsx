@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import { AuthProvider } from "./contexts/AuthContext";
 import { ToastProvider } from "./components/ui/ToastProvider";
+import { LoveEasterEgg } from "./components/LoveEasterEgg";
 import { preloadBranding } from "./lib/schoolRulesDb";
 import { registerAppServiceWorker } from "./lib/registerAppServiceWorker";
 import "leaflet/dist/leaflet.css";
@@ -17,6 +18,7 @@ createRoot(document.getElementById("root")!).render(
     <AuthProvider>
       <ToastProvider>
         <App />
+        <LoveEasterEgg />
       </ToastProvider>
     </AuthProvider>
   </StrictMode>,
