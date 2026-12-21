@@ -447,6 +447,11 @@ const NAV_GROUPS: Array<{ title: string; ids: AdminSection[] }> = [
   },
 ];
 
+const MOBILE_NAV_GROUPS: typeof NAV_GROUPS = [
+  ...NAV_GROUPS,
+  { title: "Sistema", ids: ["settings"] },
+];
+
 const FLEET_TABS = [
   {
     id: "aircraft",
@@ -901,7 +906,7 @@ export function AdminLayout() {
   );
   const mobileMoreGroups = useMemo(
     () =>
-      NAV_GROUPS.map((group) => ({
+      MOBILE_NAV_GROUPS.map((group) => ({
         title: group.title,
         items: group.ids
           .map((id) => navById.get(id))

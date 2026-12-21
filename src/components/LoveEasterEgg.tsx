@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "../contexts/AuthContext";
 import "./LoveEasterEgg.css";
 
+const SHOW_LOVE_EASTER_EGG = false;
+
 export function LoveEasterEgg() {
   const { user, loading } = useAuth();
 
   // Use only the authenticated account, never a profile field or a URL parameter.
-  if (loading || user?.email.trim().toLowerCase() !== "led@epeac.com.br") return null;
+  if (!SHOW_LOVE_EASTER_EGG || loading || user?.email.trim().toLowerCase() !== "led@epeac.com.br") return null;
 
   return <LoveSurprise key={user.id} />;
 }
