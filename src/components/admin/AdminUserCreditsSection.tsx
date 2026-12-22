@@ -14,8 +14,9 @@ function formatExpiration(purchaseDate: string, validityDays: string): string | 
   d.setDate(d.getDate() + days);
   return new Intl.DateTimeFormat("pt-BR", { dateStyle: "short" }).format(d);
 }
-import { createAdminUserCredit, deleteAdminUserCredit, deleteAdminUserCreditAdjustment, updateAdminUserCredit, updateAdminUserCreditAdjustment } from "../../lib/adminUsersDb";
+import { createAdminManualDebit, createAdminUserCredit, deleteAdminUserCredit, deleteAdminUserCreditAdjustment, updateAdminUserCredit, updateAdminUserCreditAdjustment } from "../../lib/adminUsersDb";
 import { getStudentCreditStatement } from "../../lib/creditsDb";
+import { getSagaLedgerStatus, reconcileAdminLedger, type SagaLedgerStatus } from "../../lib/adminUsersDb";
 import { getFlightCreditSalesConfig } from "../../lib/flightCreditSalesDb";
 import { listModels } from "../../lib/aircraftModelsDb";
 import type { AircraftModel } from "../../types/admin";
@@ -92,12 +93,16 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
   const [editingCreditId, setEditingCreditId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [creditRequestId, setCreditRequestId] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deletingAdjustmentId, setDeletingAdjustmentId] = useState<string | null>(null);
   const [editingAdjustmentId, setEditingAdjustmentId] = useState<string | null>(null);
   const [adjustmentForm, setAdjustmentForm] = useState<AdjustmentForm>(emptyAdjustmentForm);
   const [adjustmentModalOpen, setAdjustmentModalOpen] = useState(false);
   const [savingAdjustment, setSavingAdjustment] = useState(false);
+  const [ledgerState, setLedgerState] = useState<SagaLedgerStatus | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const report = ledgerState?.report;
 
   useEffect(() => {
     setLoadingModels(true);
@@ -112,7 +117,11 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
     setLoading(true);
     setError(null);
     try {
-      const creditConfig = await getFlightCreditSalesConfig().catch(() => null);
+      const [creditConfig, status] = await Promise.all([
+        getFlightCreditSalesConfig().catch(() => null),
+        getSagaLedgerStatus(studentUserId).catch(() => null),
+      ]);
+      setLedgerState(status);
       const next = await getStudentCreditStatement({
         viewer: { userId: user.id, role: user.role },
         studentUserId,
@@ -129,6 +138,8 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
 
   useEffect(() => {
     setForm(emptyForm);
+    setLedgerState(null);
+    setStatement(null);
     setEditingCreditId(null);
     void load();
   }, [load]);
@@ -191,6 +202,7 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
   }
 
   function openCreate() {
+    setCreditRequestId(crypto.randomUUID());
     setEditingCreditId(null);
     setForm(emptyForm);
     setModalOpen(true);
@@ -206,7 +218,7 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
         await updateAdminUserCredit(editingCreditId, input);
         showToast({ variant: "success", message: "Crédito atualizado." });
       } else {
-        const saga = await createAdminUserCredit(input);
+        const saga = await createAdminUserCredit(input, creditRequestId);
         if (saga?.ok) {
           showToast({
             variant: "success",
@@ -228,7 +240,27 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
     }
   }
 
+  async function syncLedger(key?: string, description?: string) {
+    if (syncing || !ledgerState?.enabled) return;
+    const prompt = key
+      ? `Excluir ${description} de ${studentName} no SAGA e no sistema? O histórico será preservado. Esta ação não devolve dinheiro.`
+      : `Conciliar todo o extrato de ${studentName}? Lançamentos vinculados que desapareceram do SAGA serão estornados no sistema.`;
+    if (!window.confirm(prompt)) return;
+    setSyncing(true);
+    try {
+      await reconcileAdminLedger(studentUserId, key);
+      showToast({ variant: "success", message: key ? "Exclusão confirmada nos dois sistemas." : "Conferência concluída. Consulte o resumo." });
+    } catch (e) {
+      showToast({ variant: "error", message: (e as Error).message });
+    } finally {
+      await load();
+      setSyncing(false);
+    }
+  }
+
   async function handleDelete(purchase: StudentCreditPurchase) {
+    if (ledgerState?.enabled) return syncLedger("c:" + purchase.id,
+      `a compra de ${purchase.hours} h de ${purchase.aircraftModelName} em ${purchase.purchaseDate}`);
     if (!window.confirm(`Remover o crédito de ${purchase.aircraftModelName}?`)) return;
     setDeletingId(purchase.id);
     try {
@@ -260,6 +292,8 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
   }
 
   async function handleDeleteAdjustment(adjustment: StudentCreditStatement["adjustments"][number]) {
+    if (ledgerState?.enabled) return syncLedger("d:" + adjustment.id,
+      `o débito de ${Math.abs(adjustment.hours)} h (${adjustment.reason || adjustmentActionLabel(adjustment)})`);
     if (!window.confirm(`Remover este ${adjustmentActionLabel(adjustment)} de ${Math.abs(adjustment.hours).toFixed(2)}h?`)) return;
     setDeletingAdjustmentId(adjustment.id);
     try {
@@ -294,6 +328,47 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
     }
   }
 
+  const [debitOpen, setDebitOpen] = useState(false);
+  const [savingDebit, setSavingDebit] = useState(false);
+  const [debitError, setDebitError] = useState("");
+  const today = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
+  const field = "mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100";
+
+  useEffect(() => { setDebitOpen(false); }, [studentUserId]);
+
+  async function submitDebit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (savingDebit) return;
+    const data = new FormData(event.currentTarget);
+    const read = (key: string) => String(data.get(key) ?? "").trim();
+    const decimal = /^\d{1,9}([.,]\d{1,2})?$/;
+    const hours = parseNumber(read("hours"));
+    const amount = parseNumber(read("amount"));
+    const reason = read("reason");
+    if (!decimal.test(read("hours")) || hours <= 0 || !decimal.test(read("amount")) || !reason) {
+      setDebitError("Preencha o motivo e use números positivos sem separador de milhar, com até duas casas decimais. O valor pode ser zero.");
+      return;
+    }
+    const aircraftModelId = read("model");
+    const model = models.find(item => item.id === aircraftModelId);
+    const date = read("date");
+    if (!model || !window.confirm(
+      `Descontar ${hours.toFixed(2)} h de ${studentName} no sistema e no SAGA?\n${model.name} · ${date.split("-").reverse().join("/")} · ${formatBRL(amount)}\n${reason}`
+    )) return;
+    setSavingDebit(true);
+    setDebitError("");
+    try {
+      const duplicate = await createAdminManualDebit({ userId: studentUserId, aircraftModelId, date, hours, amount, reason });
+      setDebitOpen(false);
+      showToast({ variant: "success", message: duplicate ? "Débito já registrado. Nenhum novo desconto." : "Débito confirmado no sistema e no SAGA." });
+      await load();
+    } catch (e) {
+      setDebitError((e as Error).message + " Em caso de dúvida, confira o extrato antes de alterar os dados.");
+    } finally {
+      setSavingDebit(false);
+    }
+  }
+
   const isInstallment = form.paymentMethod === "Parcelado";
 
   return (
@@ -302,9 +377,15 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
         <div>
           <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">Créditos</p>
           <h3 className="mt-1 text-base font-semibold text-slate-100">Créditos de {studentName}</h3>
-          <p className="text-xs text-slate-500">Compras editáveis pelo admin e saídas calculadas pelos voos executados.</p>
+          <p className="text-xs text-slate-500">Compras, voos realizados e ajustes de saldo.</p>
         </div>
         <div className="flex flex-wrap gap-2">
+          {canAction("credit.launch") && (
+            <button type="button" disabled={loadingModels} onClick={() => { setDebitError(""); setDebitOpen(true); }}
+              className="rounded-lg border border-rose-500/50 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-950/40">
+              Adicionar débito
+            </button>
+          )}
           {canAction("credit.launch") && (
             <button
               type="button"
@@ -324,6 +405,75 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
           </button>
         </div>
       </div>
+
+      {ledgerState?.enabled && (
+        <div className="space-y-2 rounded-xl border border-slate-700 bg-slate-950/40 p-3 text-xs text-slate-300">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <strong>Conciliação SAGA · {report ? new Date(report.at).toLocaleString("pt-BR") : "Sem conferência registrada"}</strong>
+            {canAction("credit.launch") && (
+              <button type="button" disabled={syncing || loading} onClick={() => void syncLedger()}
+                className="rounded-lg border border-cyan-700 px-3 py-2 text-cyan-200 disabled:opacity-50">
+                {syncing ? "Conferindo…" : "Conciliar extrato"}
+              </button>
+            )}
+          </div>
+          {report?.balances.map(row => (
+            <p key={row.model} className={row.message ? "text-amber-300" : "text-emerald-300"}>
+              {row.model} {row.local != null && row.saga != null && row.difference != null &&
+                `· Sistema ${row.local.toFixed(2)} h · SAGA ${row.saga.toFixed(2)} h · Diferença ${row.difference.toFixed(2)} h`}
+              {row.message && " · Revisar " + row.message}
+            </p>
+          ))}
+          {report?.warnings.map((line, i) => <p key={i} className="text-amber-300">{line}</p>)}
+          {report && report.events.length > 0 && <details>
+            <summary className="cursor-pointer">Movimentações recentes</summary>
+            {report.events.map((line, i) => <p key={i}>{line}</p>)}
+          </details>}
+        </div>
+      )}
+      {!loading && !ledgerState && <p className="text-xs text-amber-300">Conciliação indisponível. Edição e exclusão suspensas até recarregar.</p>}
+      {debitOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+          <form role="dialog" aria-modal="true" aria-label="Adicionar débito" onSubmit={submitDebit}
+            className="max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-5 text-sm text-slate-200 shadow-2xl">
+            <div>
+              <h3 className="text-lg font-semibold">Adicionar débito</h3>
+              <p className="text-slate-300">{studentName}</p>
+            </div>
+            <fieldset disabled={savingDebit} className="grid gap-3 sm:grid-cols-2">
+              <label>Modelo de aeronave
+                <select required name="model" defaultValue="" className={field}>
+                  <option value="">Selecione</option>
+                  {models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}
+                </select>
+              </label>
+              <label>Data do lançamento
+                <input required type="date" name="date" max={today} defaultValue={today} className={field} />
+              </label>
+              <label>Horas a descontar
+                <input name="hours" required inputMode="decimal" placeholder="Ex. 1,70" className={field} />
+              </label>
+              <label>Valor total (R$)
+                <input name="amount" required inputMode="decimal" placeholder="Ex. 1694,90" className={field} />
+              </label>
+              <label className="sm:col-span-2">Motivo
+                <input required name="reason" maxLength={150} placeholder="Ex. Voo de check ANAC" className={field} />
+              </label>
+            </fieldset>
+            <p className="rounded-lg bg-amber-500/10 p-3 text-xs text-amber-200">
+              Use horas decimais positivas (1,70 h = 1h42). Informe 0 para ajustes sem valor financeiro.
+              O débito será lançado também no SAGA. Não repita lançamentos já existentes. Não há estorno automático.
+            </p>
+            {debitError && <p role="alert" className="text-sm text-rose-300">{debitError}</p>}
+            <div className="flex justify-end gap-3">
+              <button type="button" disabled={savingDebit} onClick={() => setDebitOpen(false)}>Cancelar</button>
+              <button type="submit" disabled={savingDebit} className="rounded-lg bg-rose-700 px-4 py-2 font-semibold text-white hover:bg-rose-600 disabled:opacity-50">
+                {savingDebit ? "Conferindo com o SAGA…" : "Lançar nos dois sistemas"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {modalOpen ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
@@ -519,26 +669,32 @@ export function AdminUserCreditsSection({ studentUserId, studentName, anacCode }
           statement={statement}
           title="Extrato de créditos"
           description="Resumo por modelo, compras e saídas geradas por voos executados."
-          renderPurchaseActions={(purchase) => (
+          renderPurchaseActions={(purchase) => !ledgerState || syncing || !canAction("credit.launch") ? null : (
             <>
-              <button
+              {!ledgerState.enabled && <button
                 type="button"
                 onClick={() => startEdit(purchase)}
                 className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
               >
                 Editar
-              </button>
+              </button>}
               <button
                 type="button"
                 onClick={() => void handleDelete(purchase)}
                 disabled={deletingId === purchase.id}
                 className="rounded border border-red-500/40 px-2 py-1 text-[11px] text-red-300 hover:bg-red-950/30 disabled:opacity-50"
               >
-                {deletingId === purchase.id ? "Removendo..." : "Remover"}
+                {deletingId === purchase.id ? "Removendo..." : ledgerState.enabled ? "Excluir nos dois sistemas" : "Remover"}
               </button>
             </>
           )}
-          renderAdjustmentActions={(adjustment) => (
+          renderAdjustmentActions={(adjustment) => !ledgerState || syncing || !canAction("credit.launch") ||
+            adjustment.adjustmentType === "manual_pending" ? null : ledgerState.enabled ? (
+              <button type="button" onClick={() => void handleDeleteAdjustment(adjustment)}
+                className="rounded border border-red-500/40 px-2 py-1 text-[11px] text-red-300">
+                Excluir nos dois sistemas
+              </button>
+            ) : (adjustment.adjustmentType === "manual_debit" || adjustment.adjustmentType === "saga_debit") ? null : (
             <>
               <button
                 type="button"

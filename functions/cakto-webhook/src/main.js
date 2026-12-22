@@ -241,7 +241,8 @@ function splitGroundProducts(metadata) {
 }
 
 async function createProductSalesForProposal(proposal, metadata, normalized, purchaseDate, studentUserId) {
-  const { regularProducts: products } = splitGroundProducts(metadata);
+  // Preserve a ordem original: o índice faz parte do ID de cada venda LastLink.
+  const products = proposalProducts(metadata);
   if (!products.length || !PRODUCT_SALES_COLLECTION_ID) return;
 
   await Promise.all(products.map(async (product, index) => {
@@ -288,10 +289,11 @@ async function studentUserIdForProposal(proposal, metadata) {
 }
 
 async function getGroundAircraftForCredit() {
-  if (!AIRCRAFTS_COLLECTION_ID) return null;
+  if (!AIRCRAFTS_COLLECTION_ID) throw new Error("Coleção da frota não configurada.");
   const result = await databases.listDocuments(DATABASE_ID, AIRCRAFTS_COLLECTION_ID, [
     sdk.Query.equal("school_id", [SCHOOL_ID]),
     sdk.Query.equal("type", ["ground"]),
+    sdk.Query.equal("registration", ["GND-MC01"]),
     sdk.Query.equal("active", [true]),
     sdk.Query.limit(1),
   ]).catch(() => ({ documents: [] }));
@@ -312,8 +314,10 @@ async function fulfillCommercialGroundCreditPurchase(receiptId, proposal, normal
   const purchaseDate = asIsoDate(normalized.eventAt || normalized.receivedAt);
   const creditId = `fg_${crypto.createHash("sha256").update(`${proposal.$id}:ground`).digest("hex").slice(0, 29)}`;
   const amountPaid = Math.round(groundProducts.reduce((sum, product) => sum + product.price, 0) * 100) / 100;
-  const costSnapshotJson = await buildCostSnapshot(amountPaid, normalized.paymentMethod, normalized.eventAt || normalized.receivedAt);
   const providerLabel = normalized.provider === "lastlink" ? "LastLink" : "Cakto";
+  // O caixa e as taxas já estão em product_sales. Este registro só entrega as horas.
+  const costSnapshotJson = JSON.stringify({ totalCostCalculated: 0, productAmount: amountPaid, proposalId: proposal.$id });
+  let existing = null;
 
   try {
     await databases.createDocument(
@@ -325,14 +329,14 @@ async function fulfillCommercialGroundCreditPurchase(receiptId, proposal, normal
         user_id: studentUserId,
         purchase_date: purchaseDate,
         aircraft_model_id: aircraftModelId,
-        aircraft_model_name: clean(groundAircraft.nickname) || clean(groundAircraft.registration) || "Ground School",
-        amount_paid: amountPaid,
-        payment_method: normalized.paymentMethod || providerLabel,
-        payment_installments: normalized.paymentInstallments || null,
+        aircraft_model_name: "Ground School - MC01",
+        amount_paid: 0,
+        payment_method: "Venda de produto",
+        payment_installments: null,
         validity_days: GROUND_CREDIT_VALIDITY_DAYS,
         hours: GROUND_CREDIT_HOURS,
         expires_at: addDaysIso(purchaseDate, GROUND_CREDIT_VALIDITY_DAYS),
-        notes: `Ground School tratado como crédito de horas. Compra online ${providerLabel}. Proposta ${proposal.$id}${normalized.orderId ? `, pedido ${normalized.orderId}` : ""}.`,
+        notes: `Ground School - MC01. R$ ${amountPaid.toFixed(2).replace(".", ",")} pagos na venda ${providerLabel}. Proposta ${proposal.$id}.`,
         is_night: false,
         weekday_only: false,
         created_by: "cakto-webhook",
@@ -343,16 +347,21 @@ async function fulfillCommercialGroundCreditPurchase(receiptId, proposal, normal
     );
   } catch (err) {
     if (Number(err?.code) !== 409) throw err;
+    existing = await databases.getDocument(DATABASE_ID, STUDENT_CREDITS_COLLECTION_ID, creditId);
+    if (existing.user_id !== studentUserId || existing.hours !== GROUND_CREDIT_HOURS ||
+        existing.school_id !== SCHOOL_ID || existing.purchase_date !== purchaseDate ||
+        existing.aircraft_model_id !== aircraftModelId || existing.amount_paid !== 0 ||
+        safeParse(existing.cost_snapshot_json, {}).productAmount !== amountPaid) {
+      throw new Error("Crédito de Ground já existente diverge da proposta. Conferir antes de reenviar.");
+    }
   }
 
-  await updateFulfillment(receiptId, proposal.$id, {
-    status: "pending",
-    error: "",
-    creditId,
-    sagaStatus: "pending",
-    sagaError: "",
-    sagaMarker: `${normalized.provider === "lastlink" ? "GFV-LASTLINK" : "GFV-CAKTO"}:${creditId}`,
-  });
+  if (!existing) {
+    await updateFulfillment(receiptId, proposal.$id, {
+      status: "pending", error: "", creditId, sagaStatus: "pending", sagaError: "",
+      sagaMarker: `${normalized.provider === "lastlink" ? "GFV-LASTLINK" : "GFV-CAKTO"}:${creditId}`,
+    });
+  }
 
   try {
     const saga = await createSagaCredit({
@@ -364,6 +373,8 @@ async function fulfillCommercialGroundCreditPurchase(receiptId, proposal, normal
       hours: GROUND_CREDIT_HOURS,
       amountPaid,
       provider: normalized.provider,
+      ground: true,
+      existing,
     });
     await updateFulfillment(receiptId, proposal.$id, {
       status: "completed",
@@ -375,6 +386,8 @@ async function fulfillCommercialGroundCreditPurchase(receiptId, proposal, normal
     });
     return { applicable: true, creditId, sagaStatus: saga.status };
   } catch (err) {
+    err.groundCreditId = creditId;
+    if (err.groundInProgress) throw err;
     await updateFulfillment(receiptId, proposal.$id, {
       status: "failed",
       error: err?.message || String(err),
@@ -587,17 +600,23 @@ async function sagaAircraftIcaoForModel(modelId) {
     SAGA_CREDIT_AIRCRAFT_ICAO;
 }
 
-async function createSagaCredit({ studentUserId, creditId, purchaseDate, expiresAt, aircraftModelId, hours, amountPaid, provider }) {
+async function createSagaCredit({ studentUserId, creditId, purchaseDate, expiresAt, aircraftModelId, hours, amountPaid, provider, ground = false, existing = null }) {
   const sagaStudentId = await sagaStudentIdForUser(studentUserId);
   const session = await loadSagaSession();
   const marker = `${provider === "lastlink" ? "GFV-LASTLINK" : "GFV-CAKTO"}:${creditId}`;
   let page = await sagaCreditPage(session, sagaStudentId);
   if (page.html.includes(marker)) return { status: "already_exists", marker, sagaStudentId };
+  if (ground) {
+    if (!/<option\b[^>]*value=["']GROUND["']/i.test(page.html)) throw new Error("GROUND indisponível no SAGA.");
+    if (existing && Date.now() - Date.parse(existing.$createdAt) < 120000) {
+      throw Object.assign(new Error("Envio de Ground em andamento. Aguarde a confirmação do SAGA."), { groundInProgress: true });
+    }
+  }
 
   const csrfToken = extractSagaCsrfToken(page.html);
   if (!csrfToken) throw new Error("Token CSRF do formulario de creditos do SAGA nao encontrado.");
   const totalValue = Math.round(amountPaid * 100) / 100;
-  const aircraftIcao = await sagaAircraftIcaoForModel(aircraftModelId);
+  const aircraftIcao = ground ? "GROUND" : await sagaAircraftIcaoForModel(aircraftModelId);
   const form = new URLSearchParams({
     _token: csrfToken,
     student_id: sagaStudentId,
@@ -608,7 +627,10 @@ async function createSagaCredit({ studentUserId, creditId, purchaseDate, expires
     value: String(totalValue),
     bank_id: SAGA_CREDIT_BANK_ID,
     expiration_at: expiresAt,
-    notes: `Compra online Cakto. ${marker}`,
+    // O importador legado lê GFV-CAKTO como vínculo local também para pedidos LastLink.
+    notes: ground
+      ? `Ground School ${provider === "lastlink" ? "LastLink" : "Cakto"}. ${marker}${provider === "lastlink" ? " GFV-CAKTO:" + creditId : ""}`
+      : `Compra online Cakto. ${marker}`,
   });
   const post = await sagaFetch("/credits", {
     method: "POST",
@@ -674,7 +696,7 @@ async function updateFulfillment(receiptId, proposalId, patch) {
       : Promise.resolve(),
     proposalId
       ? databases.updateDocument(DATABASE_ID, PROPOSALS_COLLECTION_ID, proposalId, {
-          payment_status: patch.status === "completed" ? "paid" : patch.status === "failed" ? "failed" : "created",
+          payment_status: patch.status === "completed" || clean(patch.creditId).startsWith("fg_") ? "paid" : patch.status === "failed" ? "failed" : "created",
           payment_error: clean(patch.error).slice(0, 2048),
           payment_updated_at: updatedAt,
         })
@@ -700,11 +722,11 @@ async function fulfillStudentCreditPurchase(receiptId, proposal, normalized) {
   const { groundProducts, regularProducts } = splitGroundProducts(metadata);
   if (!Number.isFinite(hours) || hours <= 0) {
     if (!regularProducts.length && !groundProducts.length) throw new Error("Proposta sem horas e sem produtos.");
+    await createProductSalesForProposal(proposal, metadata, normalized, purchaseDate, studentUserId);
     let ground = { applicable: false, creditId: "", sagaStatus: "skipped" };
     if (groundProducts.length) {
       ground = await fulfillCommercialGroundCreditPurchase(receiptId, proposal, normalized, metadata);
     }
-    await createProductSalesForProposal(proposal, metadata, normalized, purchaseDate, studentUserId);
     if (!ground.applicable) {
       await updateFulfillment(receiptId, proposal.$id, {
         status: "completed",
@@ -756,6 +778,9 @@ async function fulfillStudentCreditPurchase(receiptId, proposal, normalized) {
   }
 
   await createProductSalesForProposal(proposal, metadata, normalized, purchaseDate, studentUserId);
+  if (groundProducts.length) {
+    await fulfillCommercialGroundCreditPurchase(receiptId, proposal, normalized, metadata);
+  }
 
   await updateFulfillment(receiptId, proposal.$id, {
     status: "pending",
@@ -1439,11 +1464,20 @@ module.exports = async ({ req, res, log, error }) => {
       }
     }
     const proposalMetadata = safeParse(proposal?.products_json, null);
+    // Reentregas de pedidos antigos já concluídos não devem gerar novos créditos.
+    if (!receiptCreated && normalized.eventType === "purchase_approved" &&
+        splitGroundProducts(proposalMetadata).groundProducts.length) {
+      const previous = await databases.getDocument(DATABASE_ID, RECEIPTS_COLLECTION_ID, documentId);
+      if (previous.fulfillment_status === "completed" && previous.proposal_id === proposalId) {
+        return res.json({ ok: true, duplicate: true }, 200);
+      }
+    }
     if (normalized.eventType === "purchase_approved" && proposalMetadata?.kind === "student_credit_package") {
       try {
         const fulfillment = await fulfillStudentCreditPurchase(documentId, proposal, normalized);
         log(`Cakto credit fulfilled: proposal=${proposalId} credit=${fulfillment.creditId}`);
       } catch (fulfillmentError) {
+        if (fulfillmentError.groundCreditId) throw fulfillmentError;
         await updateFulfillment(documentId, proposalId, {
           status: "failed",
           error: fulfillmentError?.message || String(fulfillmentError),
@@ -1526,6 +1560,7 @@ module.exports = async ({ req, res, log, error }) => {
           }).catch(() => undefined);
         }
       } catch (fulfillmentError) {
+        if (fulfillmentError.groundCreditId) throw fulfillmentError;
         await updateFulfillment(documentId, proposalId, {
           status: "failed",
           error: fulfillmentError?.message || String(fulfillmentError),

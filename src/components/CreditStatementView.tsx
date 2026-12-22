@@ -384,7 +384,7 @@ export function CreditStatementView({
               <div key={adjustment.id} className="rounded-lg border border-rose-500/20 bg-slate-950/30 px-3 py-2.5 text-xs">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 space-y-1">
-                    <p className="font-medium text-slate-200">{adjustment.reason || adjustmentLabel(adjustment)}</p>
+                    <p className="font-medium text-slate-200">{adjustment.adjustmentType === "manual_pending" ? "Pendente · " : adjustment.adjustmentType === "manual_debit" ? "Débito manual · " : ""}{adjustment.reason || adjustmentLabel(adjustment)}</p>
                     <p className="text-slate-400">
                       {adjustment.aircraftIdent || "Aeronave não informada"}
                       {adjustmentPercentLabel(adjustment)}
@@ -399,7 +399,7 @@ export function CreditStatementView({
                     </p>
                   </div>
                   <div className="flex shrink-0 flex-col items-end gap-2">
-                    <strong className="text-rose-300">{Math.abs(adjustment.hours).toFixed(2)}h</strong>
+                    <strong className="text-rose-300">{adjustment.adjustmentType === "manual_pending" ? "A confirmar" : Math.abs(adjustment.hours).toFixed(2) + "h"}</strong>
                     {renderAdjustmentActions ? <div className="flex flex-wrap justify-end gap-2">{renderAdjustmentActions(adjustment)}</div> : null}
                   </div>
                 </div>

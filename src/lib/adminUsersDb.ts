@@ -30,7 +30,18 @@ export type ScheduleWeekFlightRow = {
   saga_schedule_synced_at: string | null;
 };
 
+export type SagaLedgerStatus = {
+  enabled: boolean;
+  report?: {
+    at: string;
+    warnings: string[];
+    events: string[];
+    balances: Array<{ model: string; local?: number; saga?: number; difference?: number; message: string }>;
+  } | null;
+};
+
 type AdminUsersResponse = {
+  ledgerStatus?: SagaLedgerStatus;
   users?: AdminUserSummary[];
   user?: AdminUserDetail;
   flights?: AdminFlightReportPage["flights"];
@@ -59,6 +70,7 @@ type AdminUsersResponse = {
   saga?: EnrollmentSagaResult;
   access?: EnrollmentAccessResult;
   creditSaga?: CreditSagaResult;
+  duplicate?: boolean;
   data?: SagaAnacPerson;
   anacSync?: AdminUserAnacSyncResult;
   auditRecorded?: boolean;
@@ -699,8 +711,29 @@ export async function setAdminUserFlightReviewClubMembership(
   return response.user;
 }
 
-export async function createAdminUserCredit(input: StudentCreditInput): Promise<CreditSagaResult | null> {
-  const response = await executeAdminUsers({ action: "createCredit", credit: input });
+export async function getSagaLedgerStatus(userId: string): Promise<SagaLedgerStatus> {
+  const result = await executeAdminUsers({ action: "getSagaLedgerStatus", userId });
+  if (!result.ledgerStatus) throw new Error("Estado da conciliação indisponível.");
+  return result.ledgerStatus;
+}
+
+export async function reconcileAdminLedger(userId: string, key?: string): Promise<void> {
+  const result = await executeAdminUsersAsync({
+    action: key ? "deleteLinkedLedgerEntry" : "syncStudentLedger", userId, key,
+  });
+  if (!result.ok) throw new Error(result.message || "Conciliação não confirmada.");
+}
+
+export async function createAdminManualDebit(debit: {
+  userId: string; aircraftModelId: string; date: string; hours: number; amount: number; reason: string;
+}): Promise<boolean> {
+  const response = await executeAdminUsers({ action: "createManualDebit", debit });
+  if (!response.ok) throw new Error(response.message || "Débito sem confirmação. Verifique o extrato.");
+  return Boolean(response.duplicate);
+}
+
+export async function createAdminUserCredit(input: StudentCreditInput, requestId = crypto.randomUUID() as string): Promise<CreditSagaResult | null> {
+  const response = await executeAdminUsers({ action: "createCredit", credit: input, requestId });
   return response.creditSaga ?? null;
 }
 

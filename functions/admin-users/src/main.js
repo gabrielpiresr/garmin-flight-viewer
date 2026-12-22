@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const { isDebit, importSagaDebits } = require("./sagaDebitImport");
 const fs = require("node:fs");
 const path = require("node:path");
 const sdk = require("node-appwrite");
@@ -27,6 +28,7 @@ const { PROVA_ACTIONS, createProvaService } = require("./provas");
 const memberkit = require("./memberkit");
 const lastlink = require("./lastlink");
 const { sanitizeCapacityProjectionSettings, projectionCourseCode, isWeekendIso, resolveCourseFlownHours } = require("./capacityProjectionSettings");
+const nightDelivery = require("./nightDelivery");
 const { nightMinutesFromFlightMeta, nightSurchargeDebitHours } = require("./nightSurcharge");
 
 let sharpModule = undefined;
@@ -1166,7 +1168,10 @@ function sagaHtmlTables(html) {
           text: sagaTextFromHtml(cellMatch[0]),
         });
       }
-      if (cells.some((cell) => cell.text)) rows.push(cells);
+      if (cells.some((cell) => cell.text)) {
+        cells.sourceId = rowHtml.match(/data-form-id=["']form-delete-(\d+)["']/i)?.[1];
+        rows.push(cells);
+      }
     }
     if (!rows.length) continue;
     const firstHeaderIndex = rows.findIndex((row) => row.some((cell) => cell.tag === "th"));
@@ -1174,7 +1179,11 @@ function sagaHtmlTables(html) {
     const headerRow = rows[headerIndex];
     const bodyRows = rows
       .filter((row) => row.every((cell) => cell.tag !== "th"))
-      .map((row) => row.map((cell) => cell.text))
+      .map((row) => {
+        const values = row.map((cell) => cell.text);
+        if (row.sourceId) values.sourceId = row.sourceId;
+        return values;
+      })
       .filter((row) => row.some(Boolean));
     tables.push({
       headers: headerRow.map((cell) => cell.text).filter(Boolean),
@@ -1359,6 +1368,7 @@ function sagaCreditFromCells(cells, columnMap = SAGA_DEFAULT_CREDIT_COLUMN_MAP) 
     const index = Number.isInteger(columnMap?.[def.key]) ? columnMap[def.key] : def.defaultIndex;
     item[def.key] = rawCells[index] || "";
   }
+  item.sagaCreditId = rawCells.sourceId || "";
   item.rawCells = rawCells;
   return item;
 }
@@ -1369,6 +1379,7 @@ function applySagaCreditColumnMap(rows, columnMap) {
     // Preserve metadata attached during scraping (student/anac/sagaUserId).
     return {
       ...mapped,
+      sagaCreditId: row.sagaCreditId || mapped.sagaCreditId,
       sagaUserId: cleanString(row?.sagaUserId),
       studentName: cleanString(row?.studentName),
       studentEmail: cleanString(row?.studentEmail),
@@ -2199,6 +2210,7 @@ function compactSagaImportSummary(summary) {
         failures: Array.isArray(staleCleanup.failures) ? staleCleanup.failures.slice(0, 50) : [],
       }
       : undefined,
+    nightDeliveryIssues: summary.nightDeliveryIssues?.slice(0, 30),
     deletedFlights: Array.isArray(summary.deletedFlights) ? summary.deletedFlights.slice(0, 50) : [],
     adoptedFlights: Array.isArray(summary.adoptedFlights) ? summary.adoptedFlights.slice(0, 50) : [],
     skippedFlights: Array.isArray(summary.skippedFlights) ? summary.skippedFlights.slice(0, 50) : [],
@@ -4956,7 +4968,69 @@ function resolveSagaCreditAircraftIcaoForLocalModel(mapping, modelId) {
     SAGA_CREDIT_AIRCRAFT_ICAO;
 }
 
-async function createManualSagaCredit(localCreditDoc, logs = []) {
+async function postSagaCreditRemoval(form, sagaStudentId, cookieJar) {
+  return sagaFetch(
+    "/credits?action=remove",
+    {
+      method: "POST",
+      body: form.toString(),
+      headers: {
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "content-type": "application/x-www-form-urlencoded",
+        origin: SAGA_BASE_URL,
+        referer: `${SAGA_BASE_URL}/credits/create?student_id=${encodeURIComponent(sagaStudentId)}`,
+      },
+    },
+    cookieJar,
+  );
+}
+
+async function prepareManualDebit(debit, marker) {
+  const { userId, aircraftModelId, date, hours, amount, reason } = debit;
+  const profile = await getProfileByUserId(userId);
+  const studentId = cleanString(profile?.saga_user_id);
+  if (profile?.school_id !== SCHOOL_ID || !/^\d+$/.test(studentId)) {
+    throw Object.assign(new Error("Aluno sem vínculo válido com o SAGA nesta escola."), { status: 400 });
+  }
+  const mapping = await loadSagaImportMapping();
+  const icao = resolveSagaCreditAircraftIcaoForLocalModel(mapping, aircraftModelId);
+  if (mapping.creditAircraftBySaga?.[icao] !== aircraftModelId || /ground/i.test(icao)) {
+    throw Object.assign(new Error("Modelo sem correspondência de voo no SAGA."), { status: 400 });
+  }
+  const { cookieJar, loginEmail } = await loadSagaCreditCookieJar();
+  const page = await sagaCreditPage(cookieJar, studentId);
+  const token = resolveSagaCsrfToken(page.html, cookieJar);
+  if (!token || !findSagaTable(page.html, ["Modelo", "Créditos (h)", "Valor Total"])) {
+    throw Object.assign(new Error("Não foi possível validar o extrato do SAGA."), { status: 502 });
+  }
+  function confirmed(html) {
+    return translateSagaCreditRows(html).rows.some(row =>
+      row.notes.includes(marker) && row.model === icao &&
+      Number(row.hours.replace(",", ".")) === -hours &&
+      dateBrToIso(row.purchaseDate) === date &&
+      /\d/.test(row.totalValue) && (amount === 0 || row.totalValue.includes("-")) &&
+      sagaMoneyValue(row.totalValue.replace("-", "")) === amount);
+  }
+  return {
+    name: profile.full_name, icao, confirmed: confirmed(page.html),
+    async send() {
+      const form = new URLSearchParams({
+        _token: token, student_id: studentId, created_at: date, aircraft_icao: icao,
+        type: SAGA_CREDIT_TYPE, hours: String(hours).replace(".", ","), value: String(amount),
+        bank_id: SAGA_CREDIT_PENALTY_BANK_ID, expiration_at: page.html.match(/<input\b[^>]*name="created_at"[^>]*value="(\d{4}-\d\d-\d\d)"/i)?.[1] || nowIso().slice(0, 10),
+        notes: marker + " " + reason,
+      });
+      await postSagaCreditRemoval(form, studentId, cookieJar);
+    },
+    async verify() {
+      const result = await sagaCreditPage(cookieJar, studentId);
+      await saveSagaAuthSession(cookieJar, loginEmail).catch(() => undefined);
+      return confirmed(result.html);
+    },
+  };
+}
+
+async function createManualSagaCredit(localCreditDoc, logs = [], expectedSagaId = "") {
   const userId = cleanString(localCreditDoc?.user_id);
   if (!userId) return { ok: false, status: "skipped", message: "Aluno nao informado para lancamento no SAGA." };
   const profile = await getProfileByUserId(userId).catch(() => null);
@@ -4967,6 +5041,8 @@ async function createManualSagaCredit(localCreditDoc, logs = []) {
 
   const { cookieJar, loginEmail } = await loadSagaCreditCookieJar(logs);
   const marker = `GFV-MANUAL:${localCreditDoc.$id}`;
+  if (expectedSagaId) ledger.ensure(sagaStudentId === expectedSagaId && profile.school_id === SCHOOL_ID,
+    "Vínculo SAGA alterado antes do envio.");
   let page = await sagaCreditPage(cookieJar, sagaStudentId);
   if (String(page.html || "").includes(marker)) {
     await saveSagaAuthSession(cookieJar, loginEmail).catch(() => undefined);
@@ -4979,6 +5055,8 @@ async function createManualSagaCredit(localCreditDoc, logs = []) {
   }
   const mapping = await loadSagaImportMapping().catch(() => defaultSagaImportMapping());
   const aircraftIcao = resolveSagaCreditAircraftIcaoForLocalModel(mapping, localCreditDoc.aircraft_model_id);
+  if (expectedSagaId) ledger.ensure(mapping.creditAircraftBySaga?.[aircraftIcao] === localCreditDoc.aircraft_model_id,
+    "Modelo sem correspondência no SAGA.");
   const form = new URLSearchParams({
     _token: csrfToken,
     student_id: sagaStudentId,
@@ -5089,20 +5167,7 @@ async function registerSagaCancellationPenalty(params, logs = []) {
     notes,
   });
 
-  const post = await sagaFetch(
-    "/credits?action=remove",
-    {
-      method: "POST",
-      body: form.toString(),
-      headers: {
-        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "content-type": "application/x-www-form-urlencoded",
-        origin: SAGA_BASE_URL,
-        referer: `${SAGA_BASE_URL}/credits/create?student_id=${encodeURIComponent(sagaStudentId)}`,
-      },
-    },
-    cookieJar,
-  );
+  const post = await postSagaCreditRemoval(form, sagaStudentId, cookieJar);
   if (isSagaLoginResponse(post)) {
     throw Object.assign(new Error("Sessao SAGA expirou ao lancar a multa."), { status: 401 });
   }
@@ -5198,9 +5263,231 @@ async function registerSagaNightSurchargeEntry(params, logs = []) {
   return { ok: true, status: "completed", marker, sagaStudentId, value, hours };
 }
 
+const ledger = require("./sagaLedger");
+const ledgerSync = require("./sagaLedgerSync");
+
+async function ledgerSetting(id) {
+  try {
+    const doc = await databases.getDocument(DATABASE_ID, PLATFORM_SETTINGS_COLLECTION_ID, id);
+    ledger.ensure(doc.key === id, "Chave de conciliação inválida.");
+    return JSON.parse(doc.settings_json);
+  } catch (err) {
+    if (err.code === 404) return null;
+    throw err;
+  }
+}
+
+async function saveLedgerSetting(id, body, insertOnly = false) {
+  const data = { key: id, settings_json: JSON.stringify(body) };
+  ledger.ensure(data.settings_json.length <= PLATFORM_SETTINGS_JSON_LIMIT, "Histórico excede o limite de armazenamento.");
+  const args = [DATABASE_ID, PLATFORM_SETTINGS_COLLECTION_ID, id, data];
+  if (!insertOnly) {
+    try { return await databases.updateDocument(...args); }
+    catch (err) { if (err.code !== 404) throw err; }
+  }
+  return databases.createDocument(...args, AUDIT_DOC_PERMS);
+}
+
+async function ledgerStatus(userId) {
+  const profile = await getProfileByUserId(userId);
+  const sagaId = cleanString(profile?.saga_user_id);
+  const enabled = profile?.school_id === SCHOOL_ID && ledgerSync.enabled(sagaId);
+  if (!enabled) return { enabled: false };
+  const state = await ledgerSetting("sl-" + ledger.digest([SCHOOL_ID, userId]));
+  return { enabled: true, report: state?.sagaId === sagaId ? state.report : null };
+}
+
+async function reconcileStudentLedger({ userId, sagaId, actor, cookieJar, mapping, deletion, linkOnly }) {
+  sagaId = cleanString(sagaId);
+  ledger.ensure(ledgerSync.enabled(sagaId), "Conciliação desativada para este aluno.");
+  const profile = await getProfileByUserId(userId);
+  ledger.ensure(profile?.school_id === SCHOOL_ID && cleanString(profile.saga_user_id) === sagaId,
+    "Vínculo de aluno divergente.");
+  const ctx = { userId, sagaId, linkOnly, school: SCHOOL_ID, mapping: mapping.creditAircraftBySaga,
+    reviewThrough: Number(process.env.SAGA_LEDGER_REVIEW_THROUGH_ID || 0),
+    legacyId: row => sagaCreditDocId(false, userId, row),
+    money: value => Math.round(sagaMoneyValue(value) * 100) };
+  const credits = STUDENT_CREDITS_COLLECTION_ID;
+  const adjustments = CREDIT_ADJUSTMENTS_COLLECTION_ID;
+  ledger.ensure(PLATFORM_SETTINGS_COLLECTION_ID && credits && adjustments, "Coleções da conciliação indisponíveis.");
+  let page;
+  const listOwned = (collection, field) => listAllDocuments(collection, [
+    sdk.Query.equal(field, [userId]), sdk.Query.equal("school_id", [SCHOOL_ID]),
+  ]);
+  const api = {
+    lock: async scope => {
+      const id = "lk-" + scope;
+      try { await saveLedgerSetting(id, { userId, actor, at: nowIso() }, true); }
+      catch (err) {
+        if (err.code === 409) ledger.ensure(false, "Já há uma conciliação para este aluno. Verifique a execução anterior.");
+        throw err;
+      }
+      return id;
+    },
+    unlock: id => databases.deleteDocument(DATABASE_ID, PLATFORM_SETTINGS_COLLECTION_ID, id),
+    read: scope => ledgerSetting("sl-" + scope),
+    save: (scope, state) => saveLedgerSetting("sl-" + scope, state),
+    history: (event, source, doc) => saveLedgerSetting("sh-" + ledger.digest([userId, source, event, crypto.randomUUID()]),
+      { event, source, userId, sagaId, actor, at: nowIso(), doc }, true),
+    remote: async () => {
+      page = await sagaCreditPage(cookieJar, sagaId);
+      const table = findSagaTable(page.html, ["Aeronave", "Adquirido", "Consumido", "Descontado Manualmente", "Saldo"]);
+      const creditsTable = findSagaTable(page.html, ["Modelo", "Créditos (h)", "Valor Hora", "Valor Total", "Data de Validade"]);
+      ledger.ensure(creditsTable?.headers.includes("Créditos (h)") &&
+        table?.headers.includes("Descontado Manualmente"), "Extrato SAGA não disponível.");
+      const rows = applySagaCreditColumnMap(creditsTable.rows.map(cells => ({
+        ...sagaCreditFromCells(cells), sagaUserId: sagaId, studentName: profile.full_name,
+      })), mapping.creditColumnMap);
+      rows.forEach((row, index) => { row.sagaRowIndex = index; });
+      return ledger.snapshot({ html: page.html, status: page.response.status, sagaId, rows, balances: table.rows });
+    },
+    documents: async () => [
+      ...await listOwned(credits, "user_id"), ...await listOwned(adjustments, "student_user_id"),
+    ],
+    flights: async () => {
+      const aircraft = await listAllDocuments(AIRCRAFTS_COLLECTION_ID, [sdk.Query.equal("school_id", [SCHOOL_ID])]);
+      const byIdent = new Map(aircraft.map(a => [normalizeAircraftIdent(a.registration), a]));
+      const fields = ["$id", "student_user_id", "flight_status", "saga_schedule_id", "source_filename",
+        "aircraft_ident", "aircraft_model_id", "block_time_minutes", "total_flight_minutes", "duration_sec"];
+      const query = [sdk.Query.equal("school_id", [SCHOOL_ID]), ...selectQuery(fields)];
+      const flights = await listAllDocuments(FLIGHTS_COLLECTION_ID, [...query, sdk.Query.equal("student_user_id", [userId])]);
+      const legacy = await listAllDocuments(FLIGHTS_COLLECTION_ID, [...query, sdk.Query.equal("user_id", [userId])]);
+      return [...flights, ...legacy.filter(f => !f.student_user_id)]
+        .filter(f => f.flight_status === "Realizado" && !f.saga_schedule_id &&
+          !/ghost-flight|saga-(test-)?schedule/i.test(f.source_filename || ""))
+        .map(f => {
+          const a = byIdent.get(normalizeAircraftIdent(f.aircraft_ident));
+          return { modelId: a?.model_id || f.aircraft_model_id, ground: a?.type === "ground",
+            minutes: f.block_time_minutes || f.total_flight_minutes || Math.round(f.duration_sec / 60) || 0 };
+        });
+    },
+    recoverCredit: async (row, id) => {
+      const intent = await ledgerSetting(id);
+      if (!intent || intent.sagaId !== sagaId || intent.data.user_id !== userId ||
+          intent.data.school_id !== SCHOOL_ID || intent.data.purchase_date !== dateBrToIso(row.purchaseDate) ||
+          intent.data.aircraft_model_id !== ctx.mapping[row.model] ||
+          ledger.units(intent.data.hours) !== ledger.units(row.hours) ||
+          Math.round(intent.data.amount_paid * 100) !== ctx.money(row.totalValue)) return null;
+      return databases.createDocument(DATABASE_ID, credits, id, intent.data, creditPermissions(userId));
+    },
+    removeRemote: async source => {
+      const token = resolveSagaCsrfToken(page.html, cookieJar);
+      ledger.ensure(token && /^\d+$/.test(source), "Não foi possível validar o formulário do SAGA.");
+      const result = await sagaFetch("/credits/" + source, {
+        method: "POST", body: new URLSearchParams({ _token: token, _method: "DELETE" }).toString(),
+        headers: { origin: SAGA_BASE_URL, "content-type": "application/x-www-form-urlencoded",
+          referer: SAGA_BASE_URL + "/credits/create?student_id=" + sagaId },
+      }, cookieJar);
+      ledger.ensure(!isSagaLoginResponse(result) && result.response.status < 400, "SAGA recusou a exclusão.");
+    },
+    confirm: async ({ doc, qty, reason }) => {
+      const current = await databases.getDocument(DATABASE_ID, adjustments, doc.$id);
+      ledger.ensure(ledger.signature(current) === ledger.signature(doc) &&
+        current.student_user_id === userId && current.school_id === SCHOOL_ID, "Pendência modificada.");
+      return databases.updateDocument(DATABASE_ID, adjustments, doc.$id, {
+        hours: qty / 100, adjustment_type: "manual_debit", reason,
+      }, creditAdjustmentPermissions(userId));
+    },
+    removeLocal: async doc => {
+      const collection = doc.student_user_id ? adjustments : credits;
+      const current = await databases.getDocument(DATABASE_ID, collection, doc.$id);
+      ledger.ensure(current.school_id === SCHOOL_ID && (current.student_user_id || current.user_id) === userId &&
+        ledger.signature(current) === ledger.signature(doc), "O registro local mudou durante a conciliação.");
+      await databases.deleteDocument(DATABASE_ID, collection, doc.$id);
+    },
+    insert: async ({ id, qty, date, model, row, source }) => {
+      const note = ("SAGA #" + source + " · " + (row.notes || "Lançamento") + " · " + row.totalValue).slice(0, 1024);
+      if (qty < 0) {
+        return databases.createDocument(DATABASE_ID, adjustments, id, {
+          school_id: SCHOOL_ID, student_user_id: userId, student_name: profile.full_name,
+          aircraft_model_id: model, aircraft_ident: row.model, adjustment_type: "saga_debit",
+          hours: qty / 100, percentage: 0, is_night: /NOT$/i.test(row.model),
+          occurred_at: date + "T12:00:00-03:00", reason: note, created_by: "saga-import",
+        }, creditAdjustmentPermissions(userId));
+      }
+      const expiry = dateBrToIso(row.expiresAt);
+      const data = sanitizeCreditInput({ userId, aircraftModelId: model, aircraftModelName: row.model,
+        purchaseDate: date, hours: qty / 100, amountPaid: sagaMoneyValue(row.totalValue),
+        validityDays: expiry > date ? Math.round((Date.parse(expiry) - Date.parse(date)) / 86400000) : 60,
+        paymentMethod: "SAGA", isNight: /NOT$/i.test(row.model), notes: note });
+      return databases.createDocument(DATABASE_ID, credits, id, {
+        ...data, school_id: SCHOOL_ID, created_by: actor, updated_by: actor,
+      }, creditPermissions(userId));
+    },
+  };
+  return ledgerSync.reconcile(ctx, api, deletion);
+}
+
+async function reportLedgerSync(student, cookieJar, mapping, actor, summary) {
+  const sagaId = cleanString(student.sagaUser.id);
+  try {
+    const report = await reconcileStudentLedger({ userId: student.userId, sagaId, actor, cookieJar, mapping });
+    for (const event of report.events) summary.logs.push("SAGA " + sagaId + " · " + event);
+    for (const warning of report.warnings) summary.logs.push("Revisar SAGA " + sagaId + " · " + warning);
+    for (const row of report.balances.filter(b => b.message)) {
+      summary.logs.push("Saldo SAGA " + sagaId + " · " + row.model + " · " + row.message +
+        (row.difference == null ? "" : " · diferença " + row.difference + " h"));
+    }
+  } catch (err) {
+    summary.logs.push("Conciliação incompleta SAGA " + sagaId + ": " + err.message);
+  }
+}
+
+// O piloto antigo autoriza apenas inclusões. Não habilita estornos.
+async function syncSagaDebits(rows, userId, sagaId, mapping, summary) {
+  const allowed = (process.env.SAGA_DEBIT_STUDENT_IDS || "").split(",").map(x => x.trim()).filter(Boolean);
+  if (!allowed.includes(String(sagaId)) || summary.testMode || !rows.some(isDebit)) return;
+  const profile = await getProfileByUserId(userId);
+  if (profile?.school_id !== SCHOOL_ID || String(profile.saga_user_id) !== String(sagaId)) {
+    summary.logs.push("Débitos ignorados por divergência de vínculo SAGA: " + sagaId);
+    return;
+  }
+  const existing = await listAllDocuments(CREDIT_ADJUSTMENTS_COLLECTION_ID, [
+    sdk.Query.equal("student_user_id", [userId]),
+  ]);
+  const results = await importSagaDebits({
+    rows, userId, sagaId, school: SCHOOL_ID, allowed, existing,
+    mapping: mapping.creditAircraftBySaga,
+    create: (id, data) => databases.createDocument(DATABASE_ID, CREDIT_ADJUSTMENTS_COLLECTION_ID,
+      id, data, creditAdjustmentPermissions(userId)),
+  });
+  for (const result of results) {
+    summary.logs.push("Débito SAGA " + sagaId + "/" + result.source + ": " + result.status);
+  }
+}
+
+async function adminLedgerOperation(userId, actor, options = {}) {
+  const profile = await getProfileByUserId(userId);
+  const sagaId = cleanString(profile?.saga_user_id);
+  ledger.ensure(profile?.school_id === SCHOOL_ID && ledgerSync.enabled(sagaId), "Conciliação indisponível para este aluno.");
+  const mapping = await loadSagaImportMapping();
+  const { cookieJar } = await loadSagaCreditCookieJar();
+  return reconcileStudentLedger({ userId, actor, sagaId, mapping, cookieJar, ...options });
+}
+
+async function linkOutgoingLedger(userId, actor, key) {
+  try {
+    if ((await ledgerStatus(userId)).enabled) {
+      await adminLedgerOperation(userId, actor, { linkOnly: key });
+    }
+  } catch (err) {
+    // O POST já foi confirmado. Não retornar falha de criação ou repetir o envio.
+    console.warn("[SAGA] vínculo pendente para " + key, err.message);
+  }
+}
+
+async function guardLedgerMutation(userId) {
+  ledger.ensure(!(await ledgerStatus(userId)).enabled,
+    "Use a exclusão sincronizada. Para corrigir, exclua o lançamento e crie outro.");
+}
+
 async function upsertSagaCredit(actorUserId, credit, userId, mapping, catalogs, { testMode = false, createOnly = false } = {}) {
   if (!STUDENT_CREDITS_COLLECTION_ID) {
     return { skipped: true, reason: "credits_collection_missing", aircraft: cleanString(credit.model) };
+  }
+  // Um débito espelhado nunca deve ser relido como compra pelo fallback de HH:MM.
+  if (credit.rawCells?.some(cell => /GFV-DEBIT:md-[a-f0-9]{32}/.test(String(cell)))) {
+    return { skipped: true, reason: "manual_debit", aircraft: cleanString(credit.model) };
   }
   const sagaModel = cleanString(credit.model);
   const modelId = resolveSagaCreditModelMappingId(mapping?.creditAircraftBySaga, sagaModel);
@@ -5229,7 +5516,10 @@ async function upsertSagaCredit(actorUserId, credit, userId, mapping, catalogs, 
     userId,
     purchaseDate,
     aircraftModelId: modelId,
-    aircraftModelName: model?.name || sagaModel,
+    // GROUND e MC01 podem compartilhar o mesmo ID. O extrato distingue Ground pelo nome.
+    aircraftModelName: /^ground(?:\s+schools?)?$/i.test(sagaModel) && model?.name && !/\bground\b/i.test(model.name)
+      ? `Ground School - ${model.name}`
+      : model?.name || sagaModel,
     amountPaid: splitAmount > 0 ? splitAmount : originalAmount,
     paymentMethod: "SAGA",
     paymentInstallments: null,
@@ -7241,9 +7531,9 @@ async function importSagaFlightGroup(group, mapping, catalogs, usersByCanac, { t
     : false;
   await ensureSagaInstructorSignature(doc, materialized.instructor_signed_at, logs);
   await saveInstructorPaymentSnapshotServer(doc, "saga-import", materialized.instructor_signed_at);
-  const nightSurcharge = await ensureNightSurchargeForFlight(doc, { actorUserId: "saga-import", logs: logs || null });
+  const nightSurcharge = testMode ? null : await ensureNightSurchargeForFlight(doc, { actorUserId: "saga-import", logs: logs || null });
   if (logs && nightSurcharge?.status === "created") {
-    logs.push(`Adicional noturno SAGA ${group.id}: ${nightSurcharge.debitHours}h debitadas sobre ${nightSurcharge.nightMinutes}min noturnos.`);
+    logs.push(`Adicional noturno ${group.id}: débito local ${nightSurcharge.debitHours}h, SAGA: ${nightSurcharge.saga.status} ${nightSurcharge.saga.message || ""}`);
   }
 
   let fr24Attached = false;
@@ -7918,8 +8208,17 @@ async function sagaImportData(payload = {}, actorUserId = "saga-import", runtime
     try {
       await reportProgress("Creditos", `Buscando creditos SAGA de ${importedStudents.length} aluno(s).`, 0, importedStudents.length, true);
       const cookieJar = await sagaLoginSession(payload.email, payload.password, summary.logs);
+      const managed = new Set(importedStudents.filter(item =>
+        !testMode && ledgerSync.enabled(item.sagaUser.id)).map(item => item.userId));
+      const pendingLedgers = importedStudents.filter(item => managed.has(item.userId));
+      await Promise.all(Array.from({ length: Math.min(4, pendingLedgers.length) }, async () => {
+        const jar = sagaCloneCookieJar(cookieJar);
+        while (pendingLedgers.length) {
+          await reportLedgerSync(pendingLedgers.shift(), jar, mapping, actorUserId, summary);
+        }
+      }));
       const { rows: fetchedCreditRows, fetchedSagaUserIds } = await fetchSagaCreditsForUsers(
-        importedStudents.map((item) => item.sagaUser),
+        importedStudents.filter(item => !managed.has(item.userId)).map((item) => item.sagaUser),
         cookieJar,
         summary.logs,
       );
@@ -7954,7 +8253,8 @@ async function sagaImportData(payload = {}, actorUserId = "saga-import", runtime
         creditRowsByUserId.set(userId, list);
       }
       for (const [userId, userCredits] of creditRowsByUserId.entries()) {
-        creditRowsByUserId.set(userId, assignSagaCreditRowOccurrences(userId, userCredits));
+        await syncSagaDebits(userCredits, userId, userCredits[0].sagaUserId, mapping, summary);
+        creditRowsByUserId.set(userId, assignSagaCreditRowOccurrences(userId, userCredits.filter(row => !isDebit(row))));
       }
       const { settings: creditSalesSettings } = await loadFlightCreditSalesConfig();
       const segmentNightHours = creditSalesSettings.nightHoursDifferentFromDay !== false;
@@ -8045,6 +8345,10 @@ async function sagaImportData(payload = {}, actorUserId = "saga-import", runtime
       let financialIndex = 0;
       for (const entry of financialEntries) {
         const student = importedStudents.find((item) => sagaFinancialEntryMatchesStudent(entry, item.sagaUser));
+        if (student && managed.has(student.userId)) {
+          financialIndex += 1;
+          continue;
+        }
         if (!student) {
           financialIndex += 1;
           await reportProgress("Financeiro", `${financialIndex}/${financialEntries.length} lancamentos financeiros analisados.`, financialIndex, financialEntries.length);
@@ -8218,6 +8522,7 @@ function sagaImportSkipReasonLabel(reason) {
 }
 
 function sagaImportCreditSkipReasonLabel(reason) {
+  if (reason === "manual_debit") return "Débito manual já registrado como ajuste.";
   if (reason === "missing_credit_aircraft_mapping") return "Aeronave/modelo de credito sem de-para.";
   if (reason === "zero_credit_balance") return "Saldo de credito zerado no SAGA.";
   if (reason === "missing_financial_credit_hours") return "Lancamento financeiro sem horas identificaveis.";
@@ -8615,6 +8920,72 @@ function nightSurchargeReason(nightMinutes, percentage) {
   return `Adicional noturno ${percentage}% sobre ${hh}:${mm}`;
 }
 
+function nightDeliveryContext(logs = []) {
+  let session;
+  const lookup = (collection, id) => databases.getDocument(DATABASE_ID, collection, id).catch(err => {
+    if (Number(err.code) === 404) return null;
+    throw err;
+  });
+  const read = async student => {
+    session ||= await loadSagaCreditCookieJar(logs);
+    const { html, response } = await sagaCreditPage(session.cookieJar, student);
+    if (response.status !== 200) throw new Error("Extrato SAGA indisponível");
+    return { html, rows: translateSagaCreditRows(html).rows };
+  };
+  return {
+    db: databases, databaseId: DATABASE_ID, collectionId: PLATFORM_SETTINGS_COLLECTION_ID,
+    permissions: [sdk.Permission.read(sdk.Role.label("admin"))],
+    flight: id => lookup(FLIGHTS_COLLECTION_ID, id),
+    adjustment: id => lookup(CREDIT_ADJUSTMENTS_COLLECTION_ID, id),
+    csv: flightCsvTextForFinancialAdjustments,
+    student: async userId => {
+      const profile = await getProfileByUserId(userId);
+      return profile?.school_id === SCHOOL_ID ? cleanString(profile.saga_user_id) : "";
+    },
+    read,
+    async send(student, page, adjustment, details) {
+      const csrf = resolveSagaCsrfToken(page.html, session.cookieJar);
+      const mapping = await loadSagaImportMapping();
+      const model = resolveSagaCreditAircraftIcaoForLocalModel(mapping, adjustment.aircraft_model_id);
+      if (!csrf || !model || /ground/i.test(model) || mapping.creditAircraftBySaga[model] !== adjustment.aircraft_model_id) {
+        throw new Error("Token ou modelo SAGA inválido");
+      }
+      const rate = details.rate ?? (await resolveStudentHourlyRateServer(adjustment.student_user_id, adjustment.aircraft_model_id, true)).hourlyRate;
+      if (!(rate > 0)) throw new Error("Tarifa do voo ausente");
+      const form = new URLSearchParams({
+        _token: csrf, student_id: student, created_at: adjustment.flight_date,
+        aircraft_icao: model, type: SAGA_CREDIT_TYPE,
+        hours: String(-adjustment.hours).replace(".", ","),
+        value: String(Math.round(rate * -adjustment.hours * 100) / 100),
+        bank_id: SAGA_CREDIT_PENALTY_BANK_ID, expiration_at: details.expiration,
+        notes: adjustment.reason + " - voo " + adjustment.flight_id + " GFV-NIGHT-SURCHARGE:" + adjustment.flight_id,
+      });
+      const post = await sagaFetch("/credits?action=remove", {
+        method: "POST", body: form.toString(),
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: SAGA_BASE_URL,
+          referer: SAGA_BASE_URL + "/credits/create?student_id=" + student },
+      }, session.cookieJar);
+      if (isSagaLoginResponse(post)) throw new Error("Sessão SAGA expirada");
+      return read(student);
+    },
+  };
+}
+
+async function reconcileNightDeliveries(summary) {
+  const logs = summary.logs ||= [];
+  const context = nightDeliveryContext(logs);
+  const docs = await listAllDocuments(CREDIT_ADJUSTMENTS_COLLECTION_ID, [
+    sdk.Query.equal("school_id", [SCHOOL_ID]), sdk.Query.equal("adjustment_type", ["night_surcharge"]),
+  ]);
+  const issues = [];
+  for (const doc of docs) {
+    const result = await nightDelivery.deliver(context, doc);
+    if (!result.ok) issues.push(doc.flight_id + ": " + result.status + " " + (result.message || ""));
+  }
+  logs.push("Adicionais noturnos: " + docs.length + " conferidos, " + issues.length + " pendentes ou em revisão.", ...issues);
+  summary.nightDeliveryIssues = issues;
+}
+
 async function ensureNightSurchargeForFlight(flightInput, { actorUserId = "system", logs = null } = {}) {
   if (!CREDIT_ADJUSTMENTS_COLLECTION_ID || !FLIGHTS_COLLECTION_ID) {
     return { ok: false, status: "skipped", reason: "collection_missing" };
@@ -8648,7 +9019,8 @@ async function ensureNightSurchargeForFlight(flightInput, { actorUserId = "syste
   const existingDoc = existing.documents?.[0] || null;
   if (existingDoc) {
     if (cleanString(existingDoc.adjustment_type) === "night_surcharge") {
-      return { ok: true, status: "already_exists", adjustmentId: existingDoc.$id, flightId, nightMinutes, debitHours };
+      const saga = await nightDelivery.deliver(nightDeliveryContext(logs || []), existingDoc);
+      return { ok: saga.ok, status: "already_exists", adjustmentId: existingDoc.$id, flightId, nightMinutes, debitHours, saga };
     }
     return { ok: false, status: "skipped", reason: "flight_adjustment_exists", flightId };
   }
@@ -8680,17 +9052,8 @@ async function ensureNightSurchargeForFlight(flightInput, { actorUserId = "syste
     creditAdjustmentPermissions(studentUserId),
   );
 
-  const saga = await registerSagaNightSurchargeEntry({
-    studentUserId,
-    aircraftModelId: modelId,
-    hours: debitHours,
-    marker: `GFV-NIGHT-SURCHARGE:${flightId}`,
-    createdAt: payload.flight_date || nowIso().slice(0, 10),
-    mode: "remove",
-    notes: `${payload.reason} - voo ${flightId}`,
-  }, logs || []).catch((err) => ({ ok: false, status: "failed", message: err?.message || String(err) }));
-
-  return { ok: true, status: "created", adjustmentId: doc.$id, flightId, nightMinutes, debitHours, saga };
+  const saga = await nightDelivery.deliver(nightDeliveryContext(logs || []), doc);
+  return { ok: saga.ok, status: "created", adjustmentId: doc.$id, flightId, nightMinutes, debitHours, saga };
 }
 
 function hasDecodedTelemetry(decoded) {
@@ -14129,12 +14492,40 @@ async function updateInstructorPreferences(targetUserId, preferenceLevel, availa
   return getUserDetail(targetUserId);
 }
 
-async function createCredit(actorUserId, creditInput) {
+// Reserva a referência antes do envio. Em caso de timeout, consultar o marcador em vez de repetir o POST.
+async function createLinkedCredit(actor, data, sagaId, requestId) {
+  ledger.ensure(/^[a-f0-9-]{36}$/i.test(requestId), "Reabra o formulário de crédito antes de enviar.");
+  const id = "mc-" + ledger.digest([SCHOOL_ID, data.user_id, requestId]);
+  const intent = { sagaId, data: { ...data, school_id: SCHOOL_ID, created_by: actor, updated_by: actor } };
+  const current = await ledgerSetting(id);
+  if (current) {
+    ledger.ensure(ledger.digest(current) === ledger.digest(intent), "Solicitação alterada. Confira o lançamento anterior.");
+  } else {
+    await saveLedgerSetting(id, intent, true);
+    const result = await createManualSagaCredit({ ...intent.data, $id: id }, [], sagaId);
+    ledger.ensure(result.ok, result.message || "Crédito não confirmado no SAGA.");
+  }
+  await adminLedgerOperation(data.user_id, actor, { linkOnly: "c:" + id });
+  return { creditSaga: { ok: true, status: current ? "already_exists" : "completed" } };
+}
+
+async function createCredit(actorUserId, creditInput, requestId) {
   if (!STUDENT_CREDITS_COLLECTION_ID) {
     throw Object.assign(new Error("Colecao de creditos nao configurada."), { status: 500 });
   }
   const data = sanitizeCreditInput(creditInput);
   await users.get({ userId: data.user_id });
+  const profile = await getProfileByUserId(data.user_id);
+  const sagaId = cleanString(profile?.saga_user_id);
+  if (ledgerSync.enabled(sagaId)) {
+    ledger.ensure(profile.school_id === SCHOOL_ID, "Aluno de outra escola.");
+    ledger.ensure(!/GFV-/i.test(data.notes || ""), "Remova os marcadores internos do motivo.");
+    const mapping = await loadSagaImportMapping();
+    const icao = resolveSagaCreditAircraftIcaoForLocalModel(mapping, data.aircraft_model_id);
+    ledger.ensure(mapping.creditAircraftBySaga?.[icao] === data.aircraft_model_id,
+      "Modelo sem correspondência no SAGA.");
+    return createLinkedCredit(actorUserId, data, sagaId, requestId);
+  }
   const creditId = sdk.ID.unique();
   const doc = await databases.createDocument(
     DATABASE_ID,
@@ -14166,6 +14557,7 @@ async function createCredit(actorUserId, creditInput) {
 }
 
 async function updateCredit(actorUserId, creditId, creditInput) {
+  await guardLedgerMutation(cleanString(creditInput?.userId));
   if (!STUDENT_CREDITS_COLLECTION_ID) {
     throw Object.assign(new Error("Colecao de creditos nao configurada."), { status: 500 });
   }
@@ -14195,6 +14587,7 @@ async function deleteCredit(creditId, userId) {
   if (userId && existing.user_id && existing.user_id !== userId) {
     throw Object.assign(new Error("Credito nao pertence ao aluno selecionado."), { status: 400 });
   }
+  await guardLedgerMutation(existing.user_id);
   await databases.deleteDocument(DATABASE_ID, STUDENT_CREDITS_COLLECTION_ID, creditId);
 }
 
@@ -14237,6 +14630,10 @@ async function updateCreditAdjustment(actorUserId, adjustmentId, input) {
   }
   if (!adjustmentId) throw Object.assign(new Error("Lançamento não informado."), { status: 400 });
   const existing = await databases.getDocument(DATABASE_ID, CREDIT_ADJUSTMENTS_COLLECTION_ID, adjustmentId);
+  await guardLedgerMutation(existing.student_user_id);
+  if (["manual_pending", "manual_debit", "saga_debit"].includes(existing.adjustment_type)) {
+    throw Object.assign(new Error("Não é possível alterar este débito apenas no sistema local."), { status: 409 });
+  }
   const userId = cleanString(input?.userId);
   if (userId && existing.student_user_id && existing.student_user_id !== userId) {
     throw Object.assign(new Error("Lançamento não pertence ao aluno selecionado."), { status: 400 });
@@ -14273,6 +14670,10 @@ async function deleteCreditAdjustment(adjustmentId, userId) {
   }
   if (!adjustmentId) throw Object.assign(new Error("Lançamento não informado."), { status: 400 });
   const existing = await databases.getDocument(DATABASE_ID, CREDIT_ADJUSTMENTS_COLLECTION_ID, adjustmentId);
+  await guardLedgerMutation(existing.student_user_id);
+  if (["manual_pending", "manual_debit", "saga_debit"].includes(existing.adjustment_type)) {
+    throw Object.assign(new Error("Não é possível alterar este débito apenas no sistema local."), { status: 409 });
+  }
   if (userId && existing.student_user_id && existing.student_user_id !== userId) {
     throw Object.assign(new Error("Lançamento não pertence ao aluno selecionado."), { status: 400 });
   }
@@ -34695,6 +35096,12 @@ async function sagaImportAllUsersFromSaga(actorUserId = "system", options = {}) 
   summary.flightsDeleted = staleCleanup.deletedFlights.length;
   summary.deletedFlights = staleCleanup.deletedFlights;
   summary.staleCleanup = staleCleanup.diagnostics;
+  if (!flightsOnly && summaryResult?.ok !== false) {
+    await reconcileNightDeliveries(summary).catch(err => {
+      summary.nightDeliveryIssues = [String(err.message).slice(0, 240)];
+      (summary.logs ||= []).push("Falha ao conferir adicionais noturnos: " + summary.nightDeliveryIssues[0]);
+    });
+  }
   await saveSagaImportLastSummary(compactSagaImportSummary(summary)).catch(() => null);
   await saveSagaImportProgress({
     runId: importRunId,
@@ -37943,6 +38350,44 @@ async function transferSagaEnrichmentToSuccessor(staleDoc, successorDoc, logs = 
   return { transferred, changes, keepCsvFileId: keptCsvFileId || null };
 }
 
+// A ausência no relatório por período não prova que a ficha foi excluída.
+function sagaFlightAbsenceGuard(cookieJar, presentKeys, logs) {
+  let session = cookieJar;
+  const anchor = [...presentKeys].find(key => /^\d+$/.test(key));
+  async function lookup(id) {
+    session ||= (await loadSagaAuthSession()).cookieJar;
+    const path = "/flight_records/pdf/" + id;
+    const { response, html } = await sagaFetch(path, {
+      method: "GET",
+      headers: { accept: "text/html,application/pdf", referer: SAGA_BASE_URL + "/reports/operations" },
+      signal: AbortSignal.timeout(15000),
+    }, session);
+    if (response.headers.get("location") || isSagaLoginResponse({ response, html })) return "unknown";
+    if (response.status === 404 || response.status === 410) return "missing";
+    if (response.status !== 200) return "unknown";
+    if (html.startsWith("%PDF-") || (html.includes(path + '"') && /<title[^>]*>\s*Ficha\b/i.test(html))) return "found";
+    return "unknown";
+  }
+  return async id => {
+    let status = "unknown";
+    try {
+      if (/^\d+$/.test(id) && !presentKeys.has(id)) {
+        status = await lookup(id);
+        // Um 404 da própria rota ou de uma sessão inválida não autoriza exclusão.
+        if (status === "missing" && anchor && await lookup(anchor) === "found") {
+          logs.push("Ficha SAGA " + id + " ausente na consulta individual; rota confirmada.");
+          return true;
+        }
+      }
+    } catch {
+      status = "unknown";
+    }
+    logs.push("Voo SAGA " + id + " preservado: " +
+      (status === "found" ? "ficha localizada pelo ID." : "consulta individual inconclusiva."));
+    return false;
+  };
+}
+
 async function adoptDeletedSagaFlightIds({
   presentGroups = [],
   mapping,
@@ -38012,8 +38457,10 @@ async function adoptDeletedSagaFlightIds({
   const adoptedKeys = new Set();
   const adopted = [];
   const purged = [];
+  const confirmedMissing = sagaFlightAbsenceGuard(cookieJar, presentKeys, logs);
   for (const doc of staleDocs) {
     const stale = sagaLocalMatchFingerprint(doc, mapping);
+    if (!await confirmedMissing(stale.key)) continue;
     const matches = incoming
       .filter((item) => !adoptedKeys.has(item.key) && sagaDeletedFlightLooksLikeSuccessor(stale, item));
     const successor = pickFirstSagaSuccessor(matches);
@@ -38497,7 +38944,8 @@ async function sagaImportSelfCredits(actorUserId, runtimeLog) {
   }
 
   logs.push(`SAGA: usuario encontrado — ID ${cleanString(sagaUser.id)}, nome: ${cleanString(sagaUser.nome)}.`);
-  const { rows: rawCredits, fetchedSagaUserIds } = await fetchSagaCreditsForUsers([sagaUser], cookieJar, logs);
+  const managed = ledgerSync.enabled(sagaUser.id);
+  const { rows: rawCredits, fetchedSagaUserIds } = await fetchSagaCreditsForUsers(managed ? [] : [sagaUser], cookieJar, logs);
   const creditRows = applySagaCreditColumnMap(rawCredits, mapping.creditColumnMap);
   logs.push(`Creditos SAGA: ${creditRows.length} linha(s) encontrada(s) para ANAC ${anac}.`);
   logLine(`[sagaImportSelfCredits] ${creditRows.length} credito(s) para importar.`);
@@ -38517,9 +38965,14 @@ async function sagaImportSelfCredits(actorUserId, runtimeLog) {
     logs,
   };
 
+  if (managed) {
+    await reportLedgerSync({ userId: actorUserId, sagaUser }, cookieJar, mapping, actorUserId, summary);
+    return { ok: true, summary };
+  }
+  await syncSagaDebits(creditRows, actorUserId, sagaUser.id, mapping, summary);
   const creditRowsWithUser = assignSagaCreditRowOccurrences(
     actorUserId,
-    creditRows.map((c) => ({ ...c, userId: actorUserId })),
+    creditRows.filter(row => !isDebit(row)).map((c) => ({ ...c, userId: actorUserId })),
   );
   let effectiveCredits = buildSagaUnsegmentedCredits(creditRowsWithUser);
   if (segmentNightHours && creditRowsWithUser.length > 0) {
@@ -40292,8 +40745,36 @@ module.exports = async ({ req, res, log, error }) => {
       return jsonResponse(res, 200, result);
     }
 
+    if (action === "getSagaLedgerStatus") {
+      const ledgerStatusResult = await ledgerStatus(cleanString(payload.userId));
+      return jsonResponse(res, 200, { ledgerStatus: ledgerStatusResult });
+    }
+
+    if (action === "syncStudentLedger" || action === "deleteLinkedLedgerEntry") {
+      const options = {};
+      if (action === "deleteLinkedLedgerEntry") {
+        const key = cleanString(payload.key);
+        ledger.ensure(/^[cd]:[\w.-]{1,36}$/.test(key), "Identificador inválido.");
+        options.deletion = { key };
+      }
+      const report = await adminLedgerOperation(cleanString(payload.userId), actorUserId, options);
+      return jsonResponse(res, 200, { ok: true, ledgerStatus: { enabled: true, report } });
+    }
+
+    if (action === "createManualDebit") {
+      const { createManualDebit } = require("./manualDebit");
+      const result = await createManualDebit(actorUserId, payload.debit, {
+        school: SCHOOL_ID, db: DATABASE_ID, collection: CREDIT_ADJUSTMENTS_COLLECTION_ID,
+        databases, permissions: creditAdjustmentPermissions, prepare: prepareManualDebit,
+        adminRead: [sdk.Permission.read(sdk.Role.label("admin"))],
+        today: new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" }),
+      });
+      if (result.ok) await linkOutgoingLedger(payload.debit.userId, actorUserId, "d:" + result.id);
+      return jsonResponse(res, 200, result);
+    }
+
     if (action === "createCredit") {
-      const created = await createCredit(actorUserId, payload.credit);
+      const created = await createCredit(actorUserId, payload.credit, cleanString(payload.requestId));
       return jsonResponse(res, 200, { ok: true, creditSaga: created.creditSaga });
     }
 

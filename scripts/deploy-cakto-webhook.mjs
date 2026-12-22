@@ -103,6 +103,8 @@ const frcTasksCollectionId =
   env.APPWRITE_FLIGHT_REVIEW_CLUB_TASKS_COLLECTION_ID ||
   env.VITE_APPWRITE_FLIGHT_REVIEW_CLUB_TASKS_COL_ID ||
   "flight_review_club_tasks";
+await upsertVariable(functions, "APPWRITE_AIRCRAFTS_COLLECTION_ID",
+  process.env.APPWRITE_AIRCRAFTS_COLLECTION_ID || env.APPWRITE_AIRCRAFTS_COLLECTION_ID || env.VITE_APPWRITE_AIRCRAFTS_COL_ID);
 await upsertVariable(functions, "APPWRITE_STUDENT_TRACKS_COLLECTION_ID", studentTracksCollectionId);
 await upsertVariable(functions, "APPWRITE_FLIGHT_REVIEW_CLUB_MEMBERSHIPS_COLLECTION_ID", frcMembershipsCollectionId);
 await upsertVariable(functions, "APPWRITE_FLIGHT_REVIEW_CLUB_TASKS_COLLECTION_ID", frcTasksCollectionId);
